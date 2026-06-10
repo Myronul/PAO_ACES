@@ -1,0 +1,3 @@
+/home/andrei/Desktop/PAO/build/CMakeFiles/rebuild_cache.dir
+/home/andrei/Desktop/PAO/build/CMakeFiles/edit_cache.dir
+/home/andrei/Desktop/PAO/build/CMakeFiles/pao.dir

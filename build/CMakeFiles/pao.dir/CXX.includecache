@@ -1,0 +1,34 @@
+#IncludeRegexLine: ^[ 	]*[#%][ 	]*(include|import)[ 	]*[<"]([^">]+)([">])
+
+#IncludeRegexScan: ^.*$
+
+#IncludeRegexComplain: ^$
+
+#IncludeRegexTransform: 
+
+../inc/app.hpp
+stdint.h
+-
+string
+-
+SDL2/SDL.h
+-
+iostream
+-
+cstring
+-
+thread
+-
+chrono
+-
+
+/home/andrei/Desktop/PAO/src/app.cpp
+app.hpp
+/home/andrei/Desktop/PAO/src/app.hpp
+algorithm
+-
+cmath
+-
+random
+-
+
