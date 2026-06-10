@@ -2,7 +2,7 @@
 
 This project implements a real-time 2D N-body simulation (gravity + particle collisions) rendered with SDL2.
 
-This document is an optimization journal. The current source code contains only the latest path (V5), while previous versions are preserved here as technical history and benchmark references.
+This document is an optimization journal. The current source code contains only the latest path (V7 OpenCL), while previous versions are preserved here as technical history and benchmark references.
 
 ## 1. Physical Model
 
@@ -109,7 +109,7 @@ V1 still depended heavily on compiler auto-vectorization quality. V2 introduced 
 - still `O(A^2)` gravity/collision at algorithm level
 - lower constant factors and better instruction throughput.
 
-## V3 - Barnes-Hut Gravity + Spatial Hash Collision (Current Code)
+## V3 - Barnes-Hut Gravity + Spatial Hash Collision (Historical Step)
 
 ### Objective
 
@@ -222,7 +222,7 @@ V4.1 keeps the useful persistent-buffer work and removes the high-contention loc
 - better FPS in dense collision workloads
 - thread-safe lock-based variant remains documented as an experiment, but current runtime path prioritizes lower contention
 
-## V5 - Hazard-Aware Cache-Friendly Pipeline (Current Code)
+## V5 - Hazard-Aware Cache-Friendly Pipeline (Historical Step)
 
 ### Objective
 
@@ -308,6 +308,73 @@ Cell coloring becomes worthwhile at larger particle counts (>10k uniform distrib
 - V6 parallel path not present in code
 - V5 sequential narrow-phase path retained as optimal for current scene size
 
+## V7 - OpenCL GPU Gravity Backend (Current Code)
+
+### Objective
+
+Offload the gravity stage to GPU using OpenCL while preserving the optimized CPU collision pipeline.
+
+Primary target:
+
+- maximize parallel throughput for gravity all-pairs (`O(A^2)`) on GPU
+- keep integration/collision/render pipeline stable on CPU
+- avoid extra source files (single-file kernel string integration)
+
+### What was modified
+
+1. Replaced CUDA-specific runtime path with OpenCL runtime path in `app.cpp`
+- removed CUDA Driver API + NVRTC backend
+- introduced OpenCL setup directly in the same source file
+
+2. Added OpenCL gravity runtime component (`OpenCLGravityRuntime`)
+- platform/device discovery (`CL_DEVICE_TYPE_GPU`)
+- context + command queue creation
+- persistent device buffers (`d_px`, `d_py`, `d_mass`, `d_ax`, `d_ay`) sized once to max capacity
+
+3. Added runtime-compiled OpenCL kernel string
+- kernel: `gravity_tiled`
+- work-group size: 256
+- local-memory tiles for `px/py/mass`
+- inner-loop inverse distance uses `native_rsqrt` for fast math
+- build flags: `-cl-fast-relaxed-math -cl-mad-enable`
+
+4. Updated build system
+- `find_package(OpenCL REQUIRED)`
+- link to `OpenCL::OpenCL` (or fallback include/libs variables)
+
+### Parallel processing design
+
+Gravity path is now:
+
+1. build compact active SoA on CPU (`active_px/py/mass`)
+2. upload to GPU buffers
+3. launch `gravity_tiled` kernel over all active particles
+4. download `ax/ay`
+5. continue CPU integration + collision pipeline
+
+This keeps broad-phase/narrow-phase collision logic unchanged and stable while accelerating the dominant gravity compute stage.
+
+### Kernel-level optimization notes
+
+- tile size 256 selected to balance occupancy and local-memory reuse
+- each work-item computes one particle acceleration (`ax_i`, `ay_i`)
+- shared tile reuse reduces global memory pressure in the `j` loop
+- per-thread accumulation in registers minimizes write hazards
+- no inter-thread write conflicts (one output slot per work-item)
+
+### Hazards and dependencies
+
+- RAW/WAR/WAW hazards in gravity kernel are minimized by design:
+  - read-only source arrays (`px`, `py`, `mass`)
+  - exclusive write targets (`ax[i]`, `ay[i]`)
+- collision stage remains on previously optimized SoA-delta CPU path
+
+### Observed behavior on provided run
+
+- stable gravity timing around ~1.58 ms average
+- collision remains around ~1.74 ms average
+- total frame time around ~4.16 ms average (excluding external sleep/vsync effects)
+
 ## 4. Benchmarks
 
 ### Method
@@ -353,6 +420,24 @@ Cell coloring becomes worthwhile at larger particle counts (>10k uniform distrib
 | V6 Cell-coloring (experiment, reverted) | ~42.5 | ~2.14 | ~2.46 |
 | V5 restored after V6 | 40.2869 | 2.52616 | 2.39378 |
 
+### Current V7 OpenCL run
+
+| Version | FPS average | Avg accel_ms/frame | Avg collision_ms/frame |
+|---|---:|---:|---:|
+| V7 OpenCL gravity + CPU collisions | 46.368 | 1.57611 | 1.74001 |
+
+Detailed final report (provided run):
+
+- Total frames: 455
+- Total simulation time: 9.8128 s
+- Average update_ms: 3.57678
+- Average render_ms: 0.580836
+- Average frame_ms: 4.15761
+- Max frame_ms: 66.6016
+- Min frame_ms: 2.44452
+- Total collision events: 645471
+- Collision events/sec: 65778.4
+
 > Note: run-to-run variation of ~2-3 FPS is normal due to system load. V5 restored is within noise of original V5.
 
 ### Interpretation
@@ -365,13 +450,38 @@ Cell coloring becomes worthwhile at larger particle counts (>10k uniform distrib
 - V4.1 removes that lock contention hotspot and recovers collision performance while keeping the persistent-buffer improvements.
 - V5 further improves throughput by reducing dependency hazards and using more contiguous data access in collision processing.
 - V6 explored lock-free cell-coloring parallel narrow-phase; at 2048 particles the per-frame barrier overhead exceeded the parallel gain, so the path was reverted to V5 with a marginal ~0.5 ms net improvement.
+- V7 offloads gravity to OpenCL GPU kernel and improves overall throughput in the provided run while preserving collision stability on CPU.
 
 ## 5. Current Code Status
 
-- source code now contains only V5 execution path (V6 reverted)
+- source code now contains only V7 OpenCL execution path
 - V0/V1/V2 are documented only in this journal
 
 ## 6. Important Observations
+
+### OpenCL run characteristics (provided trace)
+
+For the 2048-particle collision scene, the trace shows:
+
+- `gravity_pairs=2096128` each frame (consistent with full all-pairs count)
+- per-frame `accel_ms` observed roughly in ~0.70–1.88 ms window in the shown segment
+- per-frame `collision_ms` observed roughly in ~1.37–2.24 ms window in the shown segment
+- running averages converged to:
+  - `running_avg_accel_ms=1.57611`
+  - `running_avg_collision_ms=1.74001`
+
+The final report confirms:
+
+- `FPS average = 46.368`
+- `Average update_ms = 3.57678`
+- `Average frame_ms = 4.15761`
+
+Interpretation:
+
+1. Gravity compute is stable and low-latency on OpenCL for this particle count.
+2. Collision phase remains CPU-bound and now contributes similarly (or more) than gravity in many frames.
+3. Frame-time spikes (max frame ~66.60 ms) are likely caused by host-side scheduling/render/logging jitter, not by steady-state kernel throughput.
+4. Since gravity is no longer dominant, the next large gain should come from reducing collision cost or reducing host overhead (logging + synchronization), not from further gravity micro-tuning.
 
 ### Barnes-Hut theta sensitivity for compact scenes
 
@@ -399,7 +509,7 @@ Measured comparison:
 
 ## 7. Next High-Value Steps
 
-1. Scale to larger particle counts (>10k) where V6 cell-coloring parallel phases become worthwhile.
-2. Add controlled accuracy/performance profile (`theta`, `MIN_DIST`, optional strict sqrt mode).
-3. Optional AVX path when runtime environment exposes AVX flags.
-4. GPU port (CUDA/OpenCL) for massive scale beyond practical CPU limits.
+1. Keep gravity data resident on GPU across frames to reduce host-device copy overhead.
+2. Prototype OpenCL collision broad-phase to move more frame cost off CPU.
+3. Add adaptive work-group sizing based on queried device properties.
+4. Add runtime switch for OpenCL/CPU backend selection for easier benchmarking.

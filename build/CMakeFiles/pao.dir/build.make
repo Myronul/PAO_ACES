@@ -109,6 +109,7 @@ pao: CMakeFiles/pao.dir/src/main.cpp.o
 pao: CMakeFiles/pao.dir/src/hello.cpp.o
 pao: CMakeFiles/pao.dir/src/app.cpp.o
 pao: CMakeFiles/pao.dir/build.make
+pao: /usr/lib/x86_64-linux-gnu/libOpenCL.so
 pao: /usr/lib/gcc/x86_64-linux-gnu/9/libgomp.so
 pao: /usr/lib/x86_64-linux-gnu/libpthread.so
 pao: CMakeFiles/pao.dir/link.txt

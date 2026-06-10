@@ -428,3 +428,35 @@ Parsed CXX OpenMP implicit link information from above output:
   implicit fwks: []
 
 
+Determining if the CL_VERSION_2_2 exist passed with the following output:
+Change Dir: /home/andrei/Desktop/PAO/build/CMakeFiles/CMakeTmp
+
+Run Build Command(s):/usr/bin/make cmTC_67a44/fast && /usr/bin/make -f CMakeFiles/cmTC_67a44.dir/build.make CMakeFiles/cmTC_67a44.dir/build
+make[1]: Entering directory '/home/andrei/Desktop/PAO/build/CMakeFiles/CMakeTmp'
+Building CXX object CMakeFiles/cmTC_67a44.dir/CheckSymbolExists.cxx.o
+/usr/bin/g++    -std=gnu++17 -o CMakeFiles/cmTC_67a44.dir/CheckSymbolExists.cxx.o -c /home/andrei/Desktop/PAO/build/CMakeFiles/CMakeTmp/CheckSymbolExists.cxx
+In file included from /usr/include/CL/cl.h:32,
+                 from /home/andrei/Desktop/PAO/build/CMakeFiles/CMakeTmp/CheckSymbolExists.cxx:2:
+/usr/include/CL/cl_version.h:34:104: note: #pragma message: cl_version.h: CL_TARGET_OPENCL_VERSION is not defined. Defaulting to 220 (OpenCL 2.2)
+   34 | #pragma message("cl_version.h: CL_TARGET_OPENCL_VERSION is not defined. Defaulting to 220 (OpenCL 2.2)")
+      |                                                                                                        ^
+Linking CXX executable cmTC_67a44
+/usr/bin/cmake -E cmake_link_script CMakeFiles/cmTC_67a44.dir/link.txt --verbose=1
+/usr/bin/g++       CMakeFiles/cmTC_67a44.dir/CheckSymbolExists.cxx.o  -o cmTC_67a44 
+make[1]: Leaving directory '/home/andrei/Desktop/PAO/build/CMakeFiles/CMakeTmp'
+
+
+File /home/andrei/Desktop/PAO/build/CMakeFiles/CMakeTmp/CheckSymbolExists.cxx:
+/* */
+#include </usr/include/CL/cl.h>
+
+int main(int argc, char** argv)
+{
+  (void)argv;
+#ifndef CL_VERSION_2_2
+  return ((int*)(&CL_VERSION_2_2))[argc];
+#else
+  (void)argc;
+  return 0;
+#endif
+}

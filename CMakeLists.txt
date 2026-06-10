@@ -7,6 +7,7 @@ set(CMAKE_BUILD_TYPE Debug)
 add_compile_options(-g -O2)
 
 find_package(OpenMP)
+find_package(OpenCL REQUIRED)
 
 find_package(SDL2 REQUIRED)
 include_directories(${CMAKE_SOURCE_DIR}/inc ${SDL2_INCLUDE_DIRS})
@@ -27,6 +28,13 @@ endif()
 
 if (OpenMP_CXX_FOUND)
     target_link_libraries(pao PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+if (TARGET OpenCL::OpenCL)
+    target_link_libraries(pao PRIVATE OpenCL::OpenCL)
+else()
+    target_include_directories(pao PRIVATE ${OpenCL_INCLUDE_DIRS})
+    target_link_libraries(pao PRIVATE ${OpenCL_LIBRARIES})
 endif()
 
 if (TARGET SDL2::SDL2)
