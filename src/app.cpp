@@ -8,6 +8,12 @@
 
 #include <random>
 
+#if defined(__SSE2__)
+
+#include <emmintrin.h>
+
+#endif
+
 #define NUM_ENTITIES    100000
 
 #define GRAVITYCONST    6.67430e-11
@@ -284,9 +290,15 @@ public:
 
         auto accel_start = std::chrono::steady_clock::now();
 
-        double ax[NUM_ENTITIES] = {};
+        std::array<double, NUM_ENTITIES> active_px{};
 
-        double ay[NUM_ENTITIES] = {};
+        std::array<double, NUM_ENTITIES> active_py{};
+
+        std::array<double, NUM_ENTITIES> active_mass{};
+
+        std::array<double, NUM_ENTITIES> ax_active{};
+
+        std::array<double, NUM_ENTITIES> ay_active{};
 
         std::array<int, NUM_ENTITIES> active_indices{};
 
@@ -300,7 +312,15 @@ public:
 
             {
 
-                active_indices[active_count++] = i;
+                active_indices[active_count] = i;
+
+                active_px[active_count] = particles[i].px;
+
+                active_py[active_count] = particles[i].py;
+
+                active_mass[active_count] = particles[i].mass;
+
+                active_count++;
 
             }
 
@@ -308,31 +328,89 @@ public:
 
         const double min_dist_sq = MIN_DIST * MIN_DIST;
 
+        const double gravity_k = SCALE_G * GRAVITYCONST;
+
         #pragma omp parallel for schedule(static)
 
         for (int ai = 0; ai < active_count; ++ai)
 
         {
 
-            const int i = active_indices[ai];
+            const double px_i = active_px[ai];
 
-            const Particle& pi = particles[i];
+            const double py_i = active_py[ai];
 
             double ax_i = 0.0;
 
             double ay_i = 0.0;
 
-            for (int aj = 0; aj < ai; ++aj)
+#if defined(__SSE2__)
+
+            const __m128d px_i_v = _mm_set1_pd(px_i);
+
+            const __m128d py_i_v = _mm_set1_pd(py_i);
+
+            const __m128d min_dist_sq_v = _mm_set1_pd(min_dist_sq);
+
+            const __m128d gravity_k_v = _mm_set1_pd(gravity_k);
+
+            const __m128d one_v = _mm_set1_pd(1.0);
+
+            __m128d ax_v = _mm_setzero_pd();
+
+            __m128d ay_v = _mm_setzero_pd();
+
+            int aj = 0;
+
+            for (; aj + 1 < ai; aj += 2)
 
             {
 
-                const int j = active_indices[aj];
+                const __m128d px_j = _mm_loadu_pd(&active_px[aj]);
 
-                const Particle& pj = particles[j];
+                const __m128d py_j = _mm_loadu_pd(&active_py[aj]);
 
-                const double dx = pj.px - pi.px;
+                const __m128d mass_j = _mm_loadu_pd(&active_mass[aj]);
 
-                const double dy = pj.py - pi.py;
+                const __m128d dx_v = _mm_sub_pd(px_j, px_i_v);
+
+                const __m128d dy_v = _mm_sub_pd(py_j, py_i_v);
+
+                __m128d dist_sq_v = _mm_add_pd(_mm_mul_pd(dx_v, dx_v), _mm_mul_pd(dy_v, dy_v));
+
+                dist_sq_v = _mm_max_pd(dist_sq_v, min_dist_sq_v);
+
+                const __m128d inv_dist_v = _mm_div_pd(one_v, _mm_sqrt_pd(dist_sq_v));
+
+                const __m128d inv_dist3_v = _mm_mul_pd(_mm_mul_pd(inv_dist_v, inv_dist_v), inv_dist_v);
+
+                const __m128d scale_v = _mm_mul_pd(_mm_mul_pd(gravity_k_v, mass_j), inv_dist3_v);
+
+                ax_v = _mm_add_pd(ax_v, _mm_mul_pd(scale_v, dx_v));
+
+                ay_v = _mm_add_pd(ay_v, _mm_mul_pd(scale_v, dy_v));
+
+            }
+
+            alignas(16) double ax_lanes[2];
+
+            alignas(16) double ay_lanes[2];
+
+            _mm_store_pd(ax_lanes, ax_v);
+
+            _mm_store_pd(ay_lanes, ay_v);
+
+            ax_i += ax_lanes[0] + ax_lanes[1];
+
+            ay_i += ay_lanes[0] + ay_lanes[1];
+
+            for (; aj < ai; ++aj)
+
+            {
+
+                const double dx = active_px[aj] - px_i;
+
+                const double dy = active_py[aj] - py_i;
 
                 const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
 
@@ -340,25 +418,115 @@ public:
 
                 const double inv_dist3 = inv_dist * inv_dist * inv_dist;
 
-                const double scale = SCALE_G * GRAVITYCONST * pj.mass * inv_dist3;
+                const double scale = gravity_k * active_mass[aj] * inv_dist3;
 
                 ax_i += scale * dx;
 
                 ay_i += scale * dy;
 
             }
+
+            ax_v = _mm_setzero_pd();
+
+            ay_v = _mm_setzero_pd();
+
+            aj = ai + 1;
+
+            for (; aj + 1 < active_count; aj += 2)
+
+            {
+
+                const __m128d px_j = _mm_loadu_pd(&active_px[aj]);
+
+                const __m128d py_j = _mm_loadu_pd(&active_py[aj]);
+
+                const __m128d mass_j = _mm_loadu_pd(&active_mass[aj]);
+
+                const __m128d dx_v = _mm_sub_pd(px_j, px_i_v);
+
+                const __m128d dy_v = _mm_sub_pd(py_j, py_i_v);
+
+                __m128d dist_sq_v = _mm_add_pd(_mm_mul_pd(dx_v, dx_v), _mm_mul_pd(dy_v, dy_v));
+
+                dist_sq_v = _mm_max_pd(dist_sq_v, min_dist_sq_v);
+
+                const __m128d inv_dist_v = _mm_div_pd(one_v, _mm_sqrt_pd(dist_sq_v));
+
+                const __m128d inv_dist3_v = _mm_mul_pd(_mm_mul_pd(inv_dist_v, inv_dist_v), inv_dist_v);
+
+                const __m128d scale_v = _mm_mul_pd(_mm_mul_pd(gravity_k_v, mass_j), inv_dist3_v);
+
+                ax_v = _mm_add_pd(ax_v, _mm_mul_pd(scale_v, dx_v));
+
+                ay_v = _mm_add_pd(ay_v, _mm_mul_pd(scale_v, dy_v));
+
+            }
+
+            _mm_store_pd(ax_lanes, ax_v);
+
+            _mm_store_pd(ay_lanes, ay_v);
+
+            ax_i += ax_lanes[0] + ax_lanes[1];
+
+            ay_i += ay_lanes[0] + ay_lanes[1];
+
+            for (; aj < active_count; ++aj)
+
+            {
+
+                const double dx = active_px[aj] - px_i;
+
+                const double dy = active_py[aj] - py_i;
+
+                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+
+                const double inv_dist = 1.0 / std::sqrt(dist_sq);
+
+                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
+
+                const double scale = gravity_k * active_mass[aj] * inv_dist3;
+
+                ax_i += scale * dx;
+
+                ay_i += scale * dy;
+
+            }
+
+#else
+
+            #pragma omp simd reduction(+:ax_i, ay_i)
+
+            for (int aj = 0; aj < ai; ++aj)
+
+            {
+
+                const double dx = active_px[aj] - px_i;
+
+                const double dy = active_py[aj] - py_i;
+
+                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+
+                const double inv_dist = 1.0 / std::sqrt(dist_sq);
+
+                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
+
+                const double scale = gravity_k * active_mass[aj] * inv_dist3;
+
+                ax_i += scale * dx;
+
+                ay_i += scale * dy;
+
+            }
+
+            #pragma omp simd reduction(+:ax_i, ay_i)
 
             for (int aj = ai + 1; aj < active_count; ++aj)
 
             {
 
-                const int j = active_indices[aj];
+                const double dx = active_px[aj] - px_i;
 
-                const Particle& pj = particles[j];
-
-                const double dx = pj.px - pi.px;
-
-                const double dy = pj.py - pi.py;
+                const double dy = active_py[aj] - py_i;
 
                 const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
 
@@ -366,7 +534,7 @@ public:
 
                 const double inv_dist3 = inv_dist * inv_dist * inv_dist;
 
-                const double scale = SCALE_G * GRAVITYCONST * pj.mass * inv_dist3;
+                const double scale = gravity_k * active_mass[aj] * inv_dist3;
 
                 ax_i += scale * dx;
 
@@ -374,9 +542,11 @@ public:
 
             }
 
-            ax[i] = ax_i;
+#endif
 
-            ay[i] = ay_i;
+            ax_active[ai] = ax_i;
+
+            ay_active[ai] = ay_i;
 
         }
 
@@ -396,13 +566,9 @@ public:
 
             Particle& p = particles[i];
 
-            /*v=a*dt*/
+            p.vx += ax_active[ai] * DT;
 
-            p.vx += ax[i] * DT;
-
-            p.vy += ay[i] * DT;
-
-            /*d=v*dt*/
+            p.vy += ay_active[ai] * DT;
 
             p.px += p.vx * DT;
 
@@ -460,17 +626,21 @@ public:
 
         /*elastic collisions between particles, with angle-aware response */
 
-        for (int i = 0; i < count; i++)
+        const double min_coll_dist = 2.0 * PARTICLE_RADIUS;
+
+        const double min_coll_dist_sq = min_coll_dist * min_coll_dist;
+
+        for (int ai = 0; ai < active_count; ++ai)
 
         {
 
-            if (!particles[i].active) continue;
+            const int i = active_indices[ai];
 
-            for (int j = i + 1; j < count; j++)
+            for (int aj = ai + 1; aj < active_count; ++aj)
 
             {
 
-                if (!particles[j].active) continue;
+                const int j = active_indices[aj];
 
                 Particle& a = particles[i];
 
@@ -480,11 +650,11 @@ public:
 
                 double dy = b.py - a.py;
 
-                double dist = sqrt(dx*dx + dy*dy);
+                double dist_sq = dx*dx + dy*dy;
 
-                double min_dist = 2.0 * PARTICLE_RADIUS;
+                if (dist_sq <= 0.0 || dist_sq > min_coll_dist_sq) continue;
 
-                if (dist <= 0.0 || dist > min_dist) continue;
+                double dist = sqrt(dist_sq);
 
                 collision_count++;
 
@@ -492,7 +662,7 @@ public:
 
                 double ny = dy / dist;
 
-                double overlap = 0.5 * (min_dist - dist);
+                double overlap = 0.5 * (min_coll_dist - dist);
 
                 a.px -= nx * overlap;
 
@@ -794,7 +964,7 @@ void app_loop()
 
     init_graphics();
 
-    Simulator sim;
+    static Simulator sim;
 
  
 
@@ -837,6 +1007,8 @@ void app_loop()
     int second_frames = 0;
 
     long long second_collision_events = 0;
+
+    double second_accel_ms_total = 0.0;
 
     double second_collision_ms_total = 0.0;
 
@@ -1016,6 +1188,8 @@ void app_loop()
 
         second_collision_events += collision_events;
 
+        second_accel_ms_total += accel_ms;
+
         second_collision_ms_total += collision_ms;
 
        
@@ -1036,6 +1210,10 @@ void app_loop()
 
         min_frame_ms = fmin(min_frame_ms, metrics.frame_ms);
 
+        double running_avg_accel_ms = metrics.frame > 0 ? total_accel_ms / metrics.frame : 0.0;
+
+        double running_avg_collision_ms = metrics.frame > 0 ? total_collision_ms / metrics.frame : 0.0;
+
         std::cout << "Frame " << metrics.frame << "\n"
 
                   << " active_particles=" << metrics.active_particles << "\n"
@@ -1047,6 +1225,10 @@ void app_loop()
                   << " accel_ms=" << metrics.acceleration_ms << "\n"
 
                   << " collision_ms=" << metrics.collision_ms << "\n"
+
+                  << " running_avg_accel_ms=" << running_avg_accel_ms << "\n"
+
+                  << " running_avg_collision_ms=" << running_avg_collision_ms << "\n"
 
                   << " update_ms=" << metrics.update_ms << "\n"
 
@@ -1062,11 +1244,17 @@ void app_loop()
 
         {
 
+            double avg_accel_ms_sec = second_frames > 0 ? second_accel_ms_total / second_frames : 0.0;
+
             double avg_collision_ms = second_frames > 0 ? second_collision_ms_total / second_frames : 0.0;
 
             std::cout << "SECOND SUMMARY\n"
 
                       << " collision_events_sec=" << second_collision_events << "\n"
+
+                      << " accel_ms_total_sec=" << second_accel_ms_total << "\n"
+
+                      << " avg_accel_ms_sec=" << avg_accel_ms_sec << "\n"
 
                       << " collision_ms_total_sec=" << second_collision_ms_total << "\n"
 
@@ -1077,6 +1265,8 @@ void app_loop()
             second_frames = 0;
 
             second_collision_events = 0;
+
+            second_accel_ms_total = 0.0;
 
             second_collision_ms_total = 0.0;
 
