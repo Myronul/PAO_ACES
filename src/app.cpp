@@ -1726,6 +1726,7 @@ void app_loop()
 
     SDL_DestroyTexture(texture);
 
+    
     SDL_DestroyRenderer(renderer);
 
     SDL_DestroyWindow(window);
