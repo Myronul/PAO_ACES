@@ -1,17 +1,17 @@
 [
 {
   "directory": "/home/andrei/Desktop/PAO/build",
-  "command": "/usr/bin/g++   -I/home/andrei/Desktop/PAO/inc -I/usr/include/SDL2  -g   -g -O0 -std=gnu++17 -o CMakeFiles/pao.dir/src/main.cpp.o -c /home/andrei/Desktop/PAO/src/main.cpp",
+  "command": "/usr/bin/g++   -I/home/andrei/Desktop/PAO/inc -I/usr/include/SDL2  -g   -g -O2 -mtune=native -msse2 -mssse3 -msse4.1 -msse4.2 -mno-avx -mno-avx2 -mfpmath=sse -fno-math-errno -fopenmp -std=gnu++17 -o CMakeFiles/pao.dir/src/main.cpp.o -c /home/andrei/Desktop/PAO/src/main.cpp",
   "file": "/home/andrei/Desktop/PAO/src/main.cpp"
 },
 {
   "directory": "/home/andrei/Desktop/PAO/build",
-  "command": "/usr/bin/g++   -I/home/andrei/Desktop/PAO/inc -I/usr/include/SDL2  -g   -g -O0 -std=gnu++17 -o CMakeFiles/pao.dir/src/hello.cpp.o -c /home/andrei/Desktop/PAO/src/hello.cpp",
+  "command": "/usr/bin/g++   -I/home/andrei/Desktop/PAO/inc -I/usr/include/SDL2  -g   -g -O2 -mtune=native -msse2 -mssse3 -msse4.1 -msse4.2 -mno-avx -mno-avx2 -mfpmath=sse -fno-math-errno -fopenmp -std=gnu++17 -o CMakeFiles/pao.dir/src/hello.cpp.o -c /home/andrei/Desktop/PAO/src/hello.cpp",
   "file": "/home/andrei/Desktop/PAO/src/hello.cpp"
 },
 {
   "directory": "/home/andrei/Desktop/PAO/build",
-  "command": "/usr/bin/g++   -I/home/andrei/Desktop/PAO/inc -I/usr/include/SDL2  -g   -g -O0 -std=gnu++17 -o CMakeFiles/pao.dir/src/app.cpp.o -c /home/andrei/Desktop/PAO/src/app.cpp",
+  "command": "/usr/bin/g++   -I/home/andrei/Desktop/PAO/inc -I/usr/include/SDL2  -g   -g -O2 -mtune=native -msse2 -mssse3 -msse4.1 -msse4.2 -mno-avx -mno-avx2 -mfpmath=sse -fno-math-errno -fopenmp -std=gnu++17 -o CMakeFiles/pao.dir/src/app.cpp.o -c /home/andrei/Desktop/PAO/src/app.cpp",
   "file": "/home/andrei/Desktop/PAO/src/app.cpp"
 }
 ]

@@ -109,6 +109,8 @@ pao: CMakeFiles/pao.dir/src/main.cpp.o
 pao: CMakeFiles/pao.dir/src/hello.cpp.o
 pao: CMakeFiles/pao.dir/src/app.cpp.o
 pao: CMakeFiles/pao.dir/build.make
+pao: /usr/lib/gcc/x86_64-linux-gnu/9/libgomp.so
+pao: /usr/lib/x86_64-linux-gnu/libpthread.so
 pao: CMakeFiles/pao.dir/link.txt
 	@$(CMAKE_COMMAND) -E cmake_echo_color --switch=$(COLOR) --green --bold --progress-dir=/home/andrei/Desktop/PAO/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_4) "Linking CXX executable pao"
 	$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/pao.dir/link.txt --verbose=$(VERBOSE)

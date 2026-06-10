@@ -1,1 +1,1 @@
-/usr/bin/g++  -g   CMakeFiles/pao.dir/src/main.cpp.o CMakeFiles/pao.dir/src/hello.cpp.o CMakeFiles/pao.dir/src/app.cpp.o  -o pao  -lSDL2 
+/usr/bin/g++  -g   CMakeFiles/pao.dir/src/main.cpp.o CMakeFiles/pao.dir/src/hello.cpp.o CMakeFiles/pao.dir/src/app.cpp.o  -o pao  -lSDL2 /usr/lib/gcc/x86_64-linux-gnu/9/libgomp.so /usr/lib/x86_64-linux-gnu/libpthread.so 
