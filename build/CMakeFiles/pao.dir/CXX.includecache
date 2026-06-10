@@ -27,24 +27,8 @@ app.hpp
 /home/andrei/Desktop/PAO/src/app.hpp
 algorithm
 -
-array
--
 cmath
 -
-cstdint
--
-functional
--
-limits
--
 random
--
-utility
--
-vector
--
-omp.h
--
-emmintrin.h
 -
 
