@@ -8,33 +8,19 @@
 
 #include <cstdint>
 
-#include <functional>
-
 #include <limits>
 
 #include <random>
+
+#include <stdexcept>
+
+#include <string>
 
 #include <utility>
 
 #include <vector>
 
-#ifdef _OPENMP
-
-#include <omp.h>
-
-#endif
-
-#if defined(__SSE2__)
-
-#include <emmintrin.h>
-
-#endif
-
-#ifndef USE_FAST_INV_SQRT
-
-#define USE_FAST_INV_SQRT 1
-
-#endif
+#include <CL/cl.h>
 
 #define NUM_ENTITIES    100000
 
@@ -76,31 +62,387 @@ static const double CAM_SCALE_MIN = 0.2;
 
 static const double CAM_SCALE_MAX = 4.0;
 
-static inline double inv_sqrt(double x)
+static inline void cl_check(cl_int r, const char* where)
 
 {
 
-#if USE_FAST_INV_SQRT && defined(__SSE__)
+    if (r != CL_SUCCESS)
 
-    __m128 x_ps = _mm_set_ss((float)x);
+    {
 
-    __m128 y_ps = _mm_rsqrt_ss(x_ps);
+        throw std::runtime_error(std::string("OpenCL error at ") + where + ": " + std::to_string((int)r));
 
-    double y = (double)_mm_cvtss_f32(y_ps);
-
-    y = y * (1.5 - 0.5 * x * y * y);
-
-    y = y * (1.5 - 0.5 * x * y * y);
-
-    return y;
-
-#else
-
-    return 1.0 / std::sqrt(x);
-
-#endif
+    }
 
 }
+
+struct OpenCLGravityRuntime
+
+{
+
+    cl_platform_id platform = nullptr;
+
+    cl_device_id device = nullptr;
+
+    cl_context context = nullptr;
+
+    cl_command_queue queue = nullptr;
+
+    cl_program program = nullptr;
+
+    cl_kernel kernel = nullptr;
+
+    cl_mem d_px = nullptr;
+
+    cl_mem d_py = nullptr;
+
+    cl_mem d_mass = nullptr;
+
+    cl_mem d_ax = nullptr;
+
+    cl_mem d_ay = nullptr;
+
+    int capacity = 0;
+
+    std::vector<float> h_px;
+
+    std::vector<float> h_py;
+
+    std::vector<float> h_mass;
+
+    std::vector<float> h_ax;
+
+    std::vector<float> h_ay;
+
+    void init(int max_particles)
+
+    {
+
+        capacity = max_particles;
+
+        h_px.resize((size_t)capacity);
+
+        h_py.resize((size_t)capacity);
+
+        h_mass.resize((size_t)capacity);
+
+        h_ax.resize((size_t)capacity);
+
+        h_ay.resize((size_t)capacity);
+
+        cl_int err = CL_SUCCESS;
+
+        cl_uint platform_count = 0;
+
+        cl_check(clGetPlatformIDs(0, nullptr, &platform_count), "clGetPlatformIDs(count)");
+
+        if (platform_count == 0)
+
+        {
+
+            throw std::runtime_error("No OpenCL platforms found");
+
+        }
+
+        std::vector<cl_platform_id> platforms(platform_count);
+
+        cl_check(clGetPlatformIDs(platform_count, platforms.data(), nullptr), "clGetPlatformIDs(list)");
+
+        platform = platforms[0];
+
+        err = clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 1, &device, nullptr);
+
+        if (err != CL_SUCCESS)
+
+        {
+
+            throw std::runtime_error("No OpenCL GPU device found");
+
+        }
+
+        context = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &err);
+
+        cl_check(err, "clCreateContext");
+
+        queue = clCreateCommandQueue(context, device, 0, &err);
+
+        cl_check(err, "clCreateCommandQueue");
+
+        const char* kernel_src = R"(
+
+__kernel void gravity_tiled(__global const float* px,
+
+                            __global const float* py,
+
+                            __global const float* mass,
+
+                            __global float* ax,
+
+                            __global float* ay,
+
+                            const int n,
+
+                            const float min_dist_sq,
+
+                            const float gravity_k)
+
+{
+
+    const int i = get_global_id(0);
+
+    if (i >= n) return;
+
+    const float xi = px[i];
+
+    const float yi = py[i];
+
+    float axi = 0.0f;
+
+    float ayi = 0.0f;
+
+    __local float s_px[256];
+
+    __local float s_py[256];
+
+    __local float s_m[256];
+
+    const int lid = get_local_id(0);
+
+    for (int tile = 0; tile < n; tile += 256)
+
+    {
+
+        const int j = tile + lid;
+
+        if (j < n)
+
+        {
+
+            s_px[lid] = px[j];
+
+            s_py[lid] = py[j];
+
+            s_m[lid] = mass[j];
+
+        }
+
+        else
+
+        {
+
+            s_px[lid] = 0.0f;
+
+            s_py[lid] = 0.0f;
+
+            s_m[lid] = 0.0f;
+
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int count = (n - tile) > 256 ? 256 : (n - tile);
+
+        for (int tj = 0; tj < count; ++tj)
+
+        {
+
+            const int idx = tile + tj;
+
+            if (idx == i) continue;
+
+            const float dx = s_px[tj] - xi;
+
+            const float dy = s_py[tj] - yi;
+
+            float dist_sq = dx * dx + dy * dy;
+
+            dist_sq = fmaxf(dist_sq, min_dist_sq);
+
+            const float inv_dist = rsqrtf(dist_sq);
+
+            const float inv_dist3 = inv_dist * inv_dist * inv_dist;
+
+            const float scale = gravity_k * s_m[tj] * inv_dist3;
+
+            axi += scale * dx;
+
+            ayi += scale * dy;
+
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+    }
+
+    ax[i] = axi;
+
+    ay[i] = ayi;
+
+}
+
+)";
+
+        size_t src_len = std::strlen(kernel_src);
+
+        program = clCreateProgramWithSource(context, 1, &kernel_src, &src_len, &err);
+
+        cl_check(err, "clCreateProgramWithSource");
+
+        const char* build_opts = "-cl-fast-relaxed-math -cl-mad-enable";
+
+        err = clBuildProgram(program, 1, &device, build_opts, nullptr, nullptr);
+
+        if (err != CL_SUCCESS)
+
+        {
+
+            size_t log_size = 0;
+
+            clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
+
+            std::string log(log_size, '\0');
+
+            clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
+
+            throw std::runtime_error(std::string("OpenCL build failed:\n") + log);
+
+        }
+
+        kernel = clCreateKernel(program, "gravity_tiled", &err);
+
+        cl_check(err, "clCreateKernel");
+
+        const size_t bytes = (size_t)capacity * sizeof(float);
+
+        d_px = clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, &err);
+
+        cl_check(err, "clCreateBuffer(d_px)");
+
+        d_py = clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, &err);
+
+        cl_check(err, "clCreateBuffer(d_py)");
+
+        d_mass = clCreateBuffer(context, CL_MEM_READ_ONLY, bytes, nullptr, &err);
+
+        cl_check(err, "clCreateBuffer(d_mass)");
+
+        d_ax = clCreateBuffer(context, CL_MEM_WRITE_ONLY, bytes, nullptr, &err);
+
+        cl_check(err, "clCreateBuffer(d_ax)");
+
+        d_ay = clCreateBuffer(context, CL_MEM_WRITE_ONLY, bytes, nullptr, &err);
+
+        cl_check(err, "clCreateBuffer(d_ay)");
+
+    }
+
+    void run(const std::vector<double>& px,
+
+             const std::vector<double>& py,
+
+             const std::vector<double>& mass,
+
+             std::vector<double>& ax,
+
+             std::vector<double>& ay,
+
+             float min_dist_sq,
+
+             float gravity_k)
+
+    {
+
+        const int n = (int)px.size();
+
+        if (n <= 0) return;
+
+        for (int i = 0; i < n; ++i)
+
+        {
+
+            h_px[i] = (float)px[(size_t)i];
+
+            h_py[i] = (float)py[(size_t)i];
+
+            h_mass[i] = (float)mass[(size_t)i];
+
+        }
+
+        cl_int err = CL_SUCCESS;
+
+        const size_t bytes = (size_t)n * sizeof(float);
+
+        cl_check(clEnqueueWriteBuffer(queue, d_px, CL_TRUE, 0, bytes, h_px.data(), 0, nullptr, nullptr), "clEnqueueWriteBuffer(d_px)");
+
+        cl_check(clEnqueueWriteBuffer(queue, d_py, CL_TRUE, 0, bytes, h_py.data(), 0, nullptr, nullptr), "clEnqueueWriteBuffer(d_py)");
+
+        cl_check(clEnqueueWriteBuffer(queue, d_mass, CL_TRUE, 0, bytes, h_mass.data(), 0, nullptr, nullptr), "clEnqueueWriteBuffer(d_mass)");
+
+        cl_check(clSetKernelArg(kernel, 0, sizeof(cl_mem), &d_px), "clSetKernelArg(0)");
+
+        cl_check(clSetKernelArg(kernel, 1, sizeof(cl_mem), &d_py), "clSetKernelArg(1)");
+
+        cl_check(clSetKernelArg(kernel, 2, sizeof(cl_mem), &d_mass), "clSetKernelArg(2)");
+
+        cl_check(clSetKernelArg(kernel, 3, sizeof(cl_mem), &d_ax), "clSetKernelArg(3)");
+
+        cl_check(clSetKernelArg(kernel, 4, sizeof(cl_mem), &d_ay), "clSetKernelArg(4)");
+
+        cl_check(clSetKernelArg(kernel, 5, sizeof(int), &n), "clSetKernelArg(5)");
+
+        cl_check(clSetKernelArg(kernel, 6, sizeof(float), &min_dist_sq), "clSetKernelArg(6)");
+
+        cl_check(clSetKernelArg(kernel, 7, sizeof(float), &gravity_k), "clSetKernelArg(7)");
+
+        const size_t local_ws = 256;
+
+        const size_t global_ws = ((size_t)n + local_ws - 1) / local_ws * local_ws;
+
+        cl_check(clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global_ws, &local_ws, 0, nullptr, nullptr), "clEnqueueNDRangeKernel");
+
+        cl_check(clFinish(queue), "clFinish");
+
+        cl_check(clEnqueueReadBuffer(queue, d_ax, CL_TRUE, 0, bytes, h_ax.data(), 0, nullptr, nullptr), "clEnqueueReadBuffer(d_ax)");
+
+        cl_check(clEnqueueReadBuffer(queue, d_ay, CL_TRUE, 0, bytes, h_ay.data(), 0, nullptr, nullptr), "clEnqueueReadBuffer(d_ay)");
+
+        for (int i = 0; i < n; ++i)
+
+        {
+
+            ax[(size_t)i] = (double)h_ax[(size_t)i];
+
+            ay[(size_t)i] = (double)h_ay[(size_t)i];
+
+        }
+
+    }
+
+    ~OpenCLGravityRuntime()
+
+    {
+
+        if (d_px) clReleaseMemObject(d_px);
+
+        if (d_py) clReleaseMemObject(d_py);
+
+        if (d_mass) clReleaseMemObject(d_mass);
+
+        if (d_ax) clReleaseMemObject(d_ax);
+
+        if (d_ay) clReleaseMemObject(d_ay);
+
+        if (kernel) clReleaseKernel(kernel);
+
+        if (program) clReleaseProgram(program);
+
+        if (queue) clReleaseCommandQueue(queue);
+
+        if (context) clReleaseContext(context);
+
+    }
+
+};
 
 static void fb_clear()
 
@@ -272,30 +614,6 @@ class Simulator
 
 {
 
-    struct BHNode
-
-    {
-
-        double cx = 0.0;
-
-        double cy = 0.0;
-
-        double half = 0.0;
-
-        double mass = 0.0;
-
-        double comx = 0.0;
-
-        double comy = 0.0;
-
-        int body = -1; /* -1 empty, >=0 single body, -2 aggregated leaf */
-
-        bool leaf = true;
-
-        int child[4] = {-1, -1, -1, -1};
-
-    };
-
     Particle particles[NUM_ENTITIES];
 
     int count;
@@ -336,13 +654,13 @@ class Simulator
 
     std::vector<int> active_indices;
 
-    std::vector<BHNode> bh_nodes;
-
     std::vector<std::pair<long long, int>> collision_entries;
 
     std::vector<long long> collision_cell_keys;
 
     std::vector<size_t> collision_cell_offsets;
+
+    OpenCLGravityRuntime cl_gravity;
 
 public:
 
@@ -378,13 +696,13 @@ public:
 
         active_indices.reserve(NUM_ENTITIES);
 
-        bh_nodes.reserve((size_t)NUM_ENTITIES * 8 + 8);
-
         collision_entries.reserve(NUM_ENTITIES);
 
         collision_cell_keys.reserve(NUM_ENTITIES);
 
         collision_cell_offsets.reserve(NUM_ENTITIES + 1);
+
+        cl_gravity.init(NUM_ENTITIES);
 
     }
 
@@ -486,277 +804,19 @@ public:
 
         {
 
-            double min_x = active_px[0];
+            cl_gravity.run(active_px,
 
-            double max_x = active_px[0];
+                           active_py,
 
-            double min_y = active_py[0];
+                           active_mass,
 
-            double max_y = active_py[0];
+                           ax_active,
 
-            for (int ai = 1; ai < active_count; ++ai)
+                           ay_active,
 
-            {
+                           (float)min_dist_sq,
 
-                min_x = std::min(min_x, active_px[ai]);
-
-                max_x = std::max(max_x, active_px[ai]);
-
-                min_y = std::min(min_y, active_py[ai]);
-
-                max_y = std::max(max_y, active_py[ai]);
-
-            }
-
-            double root_cx = 0.5 * (min_x + max_x);
-
-            double root_cy = 0.5 * (min_y + max_y);
-
-            double root_half = 0.5 * std::max(max_x - min_x, max_y - min_y) + 1.0;
-
-            const double min_half = 1e-3;
-
-            const double theta = 0.6;
-
-            const double theta_sq = theta * theta;
-
-            bh_nodes.clear();
-
-            bh_nodes.reserve(std::max(bh_nodes.capacity(), (size_t)active_count * 8 + 8));
-
-            auto create_node = [&](double cx, double cy, double half) {
-
-                BHNode n;
-
-                n.cx = cx;
-
-                n.cy = cy;
-
-                n.half = half;
-
-                bh_nodes.push_back(n);
-
-                return (int)bh_nodes.size() - 1;
-
-            };
-
-            auto child_quadrant = [&](const BHNode& n, double x, double y) {
-
-                int qx = (x >= n.cx) ? 1 : 0;
-
-                int qy = (y >= n.cy) ? 1 : 0;
-
-                return qx + (qy << 1);
-
-            };
-
-            int root = create_node(root_cx, root_cy, root_half);
-
-            auto insert_body = [&](auto&& self, int node_id, int ai) -> void {
-
-                BHNode& node = bh_nodes[node_id];
-
-                const double x = active_px[ai];
-
-                const double y = active_py[ai];
-
-                const double m = active_mass[ai];
-
-                double old_mass = node.mass;
-
-                node.mass += m;
-
-                if (node.mass > 0.0)
-
-                {
-
-                    node.comx = (node.comx * old_mass + x * m) / node.mass;
-
-                    node.comy = (node.comy * old_mass + y * m) / node.mass;
-
-                }
-
-                if (node.leaf)
-
-                {
-
-                    if (node.body == -1)
-
-                    {
-
-                        node.body = ai;
-
-                        return;
-
-                    }
-
-                    if (node.body == -2 || node.half <= min_half)
-
-                    {
-
-                        node.body = -2;
-
-                        return;
-
-                    }
-
-                    int existing_ai = node.body;
-
-                    double node_cx = node.cx;
-
-                    double node_cy = node.cy;
-
-                    double node_half = node.half;
-
-                    bh_nodes[node_id].body = -1;
-
-                    bh_nodes[node_id].leaf = false;
-
-                    double quarter = node_half * 0.5;
-
-                    int c0 = create_node(node_cx - quarter, node_cy - quarter, quarter);
-
-                    int c1 = create_node(node_cx + quarter, node_cy - quarter, quarter);
-
-                    int c2 = create_node(node_cx - quarter, node_cy + quarter, quarter);
-
-                    int c3 = create_node(node_cx + quarter, node_cy + quarter, quarter);
-
-                    bh_nodes[node_id].child[0] = c0;
-
-                    bh_nodes[node_id].child[1] = c1;
-
-                    bh_nodes[node_id].child[2] = c2;
-
-                    bh_nodes[node_id].child[3] = c3;
-
-                    const BHNode& fresh_node = bh_nodes[node_id];
-
-                    int q_existing = child_quadrant(fresh_node, active_px[existing_ai], active_py[existing_ai]);
-
-                    int q_new = child_quadrant(fresh_node, x, y);
-
-                    self(self, fresh_node.child[q_existing], existing_ai);
-
-                    self(self, fresh_node.child[q_new], ai);
-
-                    return;
-
-                }
-
-                int q = child_quadrant(node, x, y);
-
-                self(self, node.child[q], ai);
-
-            };
-
-            for (int ai = 0; ai < active_count; ++ai)
-
-            {
-
-                insert_body(insert_body, root, ai);
-
-            }
-
-            auto accumulate_force = [&](auto&& self, int node_id, int ai, const double px_i, const double py_i, double& ax, double& ay) -> void
-
-            {
-
-                const BHNode& node = bh_nodes[node_id];
-
-                if (node.mass <= 0.0) return;
-
-                double dx = node.comx - px_i;
-
-                double dy = node.comy - py_i;
-
-                double dist_sq = dx * dx + dy * dy + 1e-12;
-
-                if (node.leaf)
-
-                {
-
-                    if (node.body == ai || node.body == -1) return;
-
-                    dist_sq = std::max(dist_sq, min_dist_sq);
-
-                    double inv_dist = inv_sqrt(dist_sq);
-
-                    double inv_dist3 = inv_dist * inv_dist * inv_dist;
-
-                    double scale = gravity_k * node.mass * inv_dist3;
-
-                    ax += scale * dx;
-
-                    ay += scale * dy;
-
-                    return;
-
-                }
-
-                double size = 2.0 * node.half;
-
-                if ((size * size) / dist_sq < theta_sq)
-
-                {
-
-                    dist_sq = std::max(dist_sq, min_dist_sq);
-
-                    double inv_dist = inv_sqrt(dist_sq);
-
-                    double inv_dist3 = inv_dist * inv_dist * inv_dist;
-
-                    double scale = gravity_k * node.mass * inv_dist3;
-
-                    ax += scale * dx;
-
-                    ay += scale * dy;
-
-                    return;
-
-                }
-
-                for (int c = 0; c < 4; ++c)
-
-                {
-
-                    if (node.child[c] >= 0)
-
-                    {
-
-                        self(self, node.child[c], ai, px_i, py_i, ax, ay);
-
-                    }
-
-                }
-
-            };
-
-#ifdef _OPENMP
-
-            #pragma omp parallel for schedule(static)
-
-#endif
-
-            for (int ai = 0; ai < active_count; ++ai)
-
-            {
-
-                double ax_i = 0.0;
-
-                double ay_i = 0.0;
-
-                const double px_i = active_px[ai];
-
-                const double py_i = active_py[ai];
-
-                accumulate_force(accumulate_force, root, ai, px_i, py_i, ax_i, ay_i);
-
-                ax_active[ai] = ax_i;
-
-                ay_active[ai] = ay_i;
-
-            }
+                           (float)gravity_k);
 
         }
 
@@ -767,12 +827,6 @@ public:
         auto accel_end = std::chrono::steady_clock::now();
 
         accel_ms = std::chrono::duration<double, std::milli>(accel_end - accel_start).count();
-
-    #ifdef _OPENMP
-
-        #pragma omp parallel for schedule(static)
-
-    #endif
 
         for (int ai = 0; ai < active_count; ++ai)
 
@@ -1077,12 +1131,6 @@ public:
             }
 
         }
-
-#ifdef _OPENMP
-
-        #pragma omp parallel for schedule(static)
-
-#endif
 
         for (int ai = 0; ai < active_count; ++ai)
 
@@ -1726,7 +1774,6 @@ void app_loop()
 
     SDL_DestroyTexture(texture);
 
-    
     SDL_DestroyRenderer(renderer);
 
     SDL_DestroyWindow(window);

@@ -33,18 +33,18 @@ cmath
 -
 cstdint
 -
-functional
--
 limits
 -
 random
+-
+stdexcept
+-
+string
 -
 utility
 -
 vector
 -
-omp.h
--
-emmintrin.h
+CL/cl.h
 -
 
