@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include <array>
+
 #include <cmath>
 
 #include <random>
@@ -286,59 +288,111 @@ public:
 
         double ay[NUM_ENTITIES] = {};
 
-        long long pair_count = 0;
+        std::array<int, NUM_ENTITIES> active_indices{};
 
-        for (int i = 0; i < count; i++)
+        int active_count = 0;
+
+        for (int i = 0; i < count; ++i)
 
         {
 
-            if (!particles[i].active) continue;
-
-            for (int j = i + 1; j < count; j++)
+            if (particles[i].active)
 
             {
 
-                if (!particles[j].active) continue;
-
-                pair_count++;
-
-                double dx   = particles[j].px - particles[i].px;
-
-                double dy   = particles[j].py - particles[i].py;
-
-                double dist = sqrt(dx*dx + dy*dy);
-
-                /*clamp minimum distance to avoid extreme forces */
-
-                if (dist < MIN_DIST) dist = MIN_DIST;
-
-                double force_over_r = SCALE_G*GRAVITYCONST/(dist * dist);
-
-                double ux = dx / dist; /*unit vector components*/
-
-                double uy = dy / dist;
-
-                ax[i] += force_over_r * particles[j].mass * ux;
-
-                ay[i] += force_over_r * particles[j].mass * uy;
-
-                ax[j] -= force_over_r * particles[i].mass * ux;
-
-                ay[j] -= force_over_r * particles[i].mass * uy;
+                active_indices[active_count++] = i;
 
             }
 
         }
 
+        const double min_dist_sq = MIN_DIST * MIN_DIST;
+
+        #pragma omp parallel for schedule(static)
+
+        for (int ai = 0; ai < active_count; ++ai)
+
+        {
+
+            const int i = active_indices[ai];
+
+            const Particle& pi = particles[i];
+
+            double ax_i = 0.0;
+
+            double ay_i = 0.0;
+
+            for (int aj = 0; aj < ai; ++aj)
+
+            {
+
+                const int j = active_indices[aj];
+
+                const Particle& pj = particles[j];
+
+                const double dx = pj.px - pi.px;
+
+                const double dy = pj.py - pi.py;
+
+                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+
+                const double inv_dist = 1.0 / std::sqrt(dist_sq);
+
+                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
+
+                const double scale = SCALE_G * GRAVITYCONST * pj.mass * inv_dist3;
+
+                ax_i += scale * dx;
+
+                ay_i += scale * dy;
+
+            }
+
+            for (int aj = ai + 1; aj < active_count; ++aj)
+
+            {
+
+                const int j = active_indices[aj];
+
+                const Particle& pj = particles[j];
+
+                const double dx = pj.px - pi.px;
+
+                const double dy = pj.py - pi.py;
+
+                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+
+                const double inv_dist = 1.0 / std::sqrt(dist_sq);
+
+                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
+
+                const double scale = SCALE_G * GRAVITYCONST * pj.mass * inv_dist3;
+
+                ax_i += scale * dx;
+
+                ay_i += scale * dy;
+
+            }
+
+            ax[i] = ax_i;
+
+            ay[i] = ay_i;
+
+        }
+
+        long long pair_count = (long long)active_count * (active_count - 1) / 2;
+
         auto accel_end = std::chrono::steady_clock::now();
 
         accel_ms = std::chrono::duration<double, std::milli>(accel_end - accel_start).count();
 
-        for (int i = 0; i < count; i++)
+        #pragma omp parallel for schedule(static)
+
+        for (int ai = 0; ai < active_count; ++ai)
 
         {
 
-            if (!particles[i].active) continue;
+            const int i = active_indices[ai];
 
             Particle& p = particles[i];
 
