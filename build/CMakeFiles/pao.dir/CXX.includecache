@@ -31,7 +31,17 @@ array
 -
 cmath
 -
+cstdint
+-
+functional
+-
+limits
+-
 random
+-
+unordered_map
+-
+vector
 -
 emmintrin.h
 -

@@ -6,11 +6,27 @@
 
 #include <cmath>
 
+#include <cstdint>
+
+#include <functional>
+
+#include <limits>
+
 #include <random>
+
+#include <unordered_map>
+
+#include <vector>
 
 #if defined(__SSE2__)
 
 #include <emmintrin.h>
+
+#endif
+
+#ifndef USE_FAST_INV_SQRT
+
+#define USE_FAST_INV_SQRT 1
 
 #endif
 
@@ -53,6 +69,34 @@ static double cam_drag_start_y = 0.0;
 static const double CAM_SCALE_MIN = 0.2;
 
 static const double CAM_SCALE_MAX = 4.0;
+
+static inline double inv_sqrt(double x)
+
+{
+
+#if USE_FAST_INV_SQRT && defined(__SSE__)
+
+    /* Fast reciprocal sqrt seed in float, refined in double precision. */
+
+    __m128 x_ps = _mm_set_ss((float)x);
+
+    __m128 y_ps = _mm_rsqrt_ss(x_ps);
+
+    double y = (double)_mm_cvtss_f32(y_ps);
+
+    y = y * (1.5 - 0.5 * x * y * y);
+
+    y = y * (1.5 - 0.5 * x * y * y);
+
+    return y;
+
+#else
+
+    return 1.0 / std::sqrt(x);
+
+#endif
+
+}
 
 static void fb_clear()
 
@@ -290,19 +334,21 @@ public:
 
         auto accel_start = std::chrono::steady_clock::now();
 
-        std::array<double, NUM_ENTITIES> active_px{};
+        std::vector<double> active_px;
 
-        std::array<double, NUM_ENTITIES> active_py{};
+        std::vector<double> active_py;
 
-        std::array<double, NUM_ENTITIES> active_mass{};
+        std::vector<double> active_mass;
 
-        std::array<double, NUM_ENTITIES> ax_active{};
+        std::vector<int> active_indices;
 
-        std::array<double, NUM_ENTITIES> ay_active{};
+        active_px.reserve(count);
 
-        std::array<int, NUM_ENTITIES> active_indices{};
+        active_py.reserve(count);
 
-        int active_count = 0;
+        active_mass.reserve(count);
+
+        active_indices.reserve(count);
 
         for (int i = 0; i < count; ++i)
 
@@ -312,245 +358,329 @@ public:
 
             {
 
-                active_indices[active_count] = i;
+                active_indices.push_back(i);
 
-                active_px[active_count] = particles[i].px;
+                active_px.push_back(particles[i].px);
 
-                active_py[active_count] = particles[i].py;
+                active_py.push_back(particles[i].py);
 
-                active_mass[active_count] = particles[i].mass;
-
-                active_count++;
+                active_mass.push_back(particles[i].mass);
 
             }
 
         }
+
+        int active_count = (int)active_indices.size();
+
+        std::vector<double> ax_active(active_count, 0.0);
+
+        std::vector<double> ay_active(active_count, 0.0);
 
         const double min_dist_sq = MIN_DIST * MIN_DIST;
 
         const double gravity_k = SCALE_G * GRAVITYCONST;
 
-        #pragma omp parallel for schedule(static)
-
-        for (int ai = 0; ai < active_count; ++ai)
+        struct BHNode
 
         {
 
-            const double px_i = active_px[ai];
+            double cx = 0.0;
 
-            const double py_i = active_py[ai];
+            double cy = 0.0;
 
-            double ax_i = 0.0;
+            double half = 0.0;
 
-            double ay_i = 0.0;
+            double mass = 0.0;
 
-#if defined(__SSE2__)
+            double comx = 0.0;
 
-            const __m128d px_i_v = _mm_set1_pd(px_i);
+            double comy = 0.0;
 
-            const __m128d py_i_v = _mm_set1_pd(py_i);
+            int body = -1; /* -1 empty, >=0 single body, -2 aggregated leaf */
 
-            const __m128d min_dist_sq_v = _mm_set1_pd(min_dist_sq);
+            bool leaf = true;
 
-            const __m128d gravity_k_v = _mm_set1_pd(gravity_k);
+            int child[4] = {-1, -1, -1, -1};
 
-            const __m128d one_v = _mm_set1_pd(1.0);
+        };
 
-            __m128d ax_v = _mm_setzero_pd();
+        long long pair_count = (long long)active_count * (active_count - 1) / 2;
 
-            __m128d ay_v = _mm_setzero_pd();
+        if (active_count > 0)
 
-            int aj = 0;
+        {
 
-            for (; aj + 1 < ai; aj += 2)
+            double min_x = active_px[0];
 
-            {
+            double max_x = active_px[0];
 
-                const __m128d px_j = _mm_loadu_pd(&active_px[aj]);
+            double min_y = active_py[0];
 
-                const __m128d py_j = _mm_loadu_pd(&active_py[aj]);
+            double max_y = active_py[0];
 
-                const __m128d mass_j = _mm_loadu_pd(&active_mass[aj]);
-
-                const __m128d dx_v = _mm_sub_pd(px_j, px_i_v);
-
-                const __m128d dy_v = _mm_sub_pd(py_j, py_i_v);
-
-                __m128d dist_sq_v = _mm_add_pd(_mm_mul_pd(dx_v, dx_v), _mm_mul_pd(dy_v, dy_v));
-
-                dist_sq_v = _mm_max_pd(dist_sq_v, min_dist_sq_v);
-
-                const __m128d inv_dist_v = _mm_div_pd(one_v, _mm_sqrt_pd(dist_sq_v));
-
-                const __m128d inv_dist3_v = _mm_mul_pd(_mm_mul_pd(inv_dist_v, inv_dist_v), inv_dist_v);
-
-                const __m128d scale_v = _mm_mul_pd(_mm_mul_pd(gravity_k_v, mass_j), inv_dist3_v);
-
-                ax_v = _mm_add_pd(ax_v, _mm_mul_pd(scale_v, dx_v));
-
-                ay_v = _mm_add_pd(ay_v, _mm_mul_pd(scale_v, dy_v));
-
-            }
-
-            alignas(16) double ax_lanes[2];
-
-            alignas(16) double ay_lanes[2];
-
-            _mm_store_pd(ax_lanes, ax_v);
-
-            _mm_store_pd(ay_lanes, ay_v);
-
-            ax_i += ax_lanes[0] + ax_lanes[1];
-
-            ay_i += ay_lanes[0] + ay_lanes[1];
-
-            for (; aj < ai; ++aj)
+            for (int ai = 1; ai < active_count; ++ai)
 
             {
 
-                const double dx = active_px[aj] - px_i;
+                min_x = std::min(min_x, active_px[ai]);
 
-                const double dy = active_py[aj] - py_i;
+                max_x = std::max(max_x, active_px[ai]);
 
-                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+                min_y = std::min(min_y, active_py[ai]);
 
-                const double inv_dist = 1.0 / std::sqrt(dist_sq);
-
-                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
-
-                const double scale = gravity_k * active_mass[aj] * inv_dist3;
-
-                ax_i += scale * dx;
-
-                ay_i += scale * dy;
+                max_y = std::max(max_y, active_py[ai]);
 
             }
 
-            ax_v = _mm_setzero_pd();
+            double root_cx = 0.5 * (min_x + max_x);
 
-            ay_v = _mm_setzero_pd();
+            double root_cy = 0.5 * (min_y + max_y);
 
-            aj = ai + 1;
+            double root_half = 0.5 * std::max(max_x - min_x, max_y - min_y) + 1.0;
 
-            for (; aj + 1 < active_count; aj += 2)
+            const double min_half = 1e-3;
+
+            const double theta = 0.6;
+
+            const double theta_sq = theta * theta;
+
+            std::vector<BHNode> nodes;
+
+            nodes.reserve((size_t)active_count * 8 + 8);
+
+            auto create_node = [&](double cx, double cy, double half) {
+
+                BHNode n;
+
+                n.cx = cx;
+
+                n.cy = cy;
+
+                n.half = half;
+
+                nodes.push_back(n);
+
+                return (int)nodes.size() - 1;
+
+            };
+
+            auto child_quadrant = [&](const BHNode& n, double x, double y) {
+
+                int qx = (x >= n.cx) ? 1 : 0;
+
+                int qy = (y >= n.cy) ? 1 : 0;
+
+                return qx + (qy << 1);
+
+            };
+
+            int root = create_node(root_cx, root_cy, root_half);
+
+            std::function<void(int, int)> insert_body = [&](int node_id, int ai) {
+
+                BHNode& node = nodes[node_id];
+
+                const double x = active_px[ai];
+
+                const double y = active_py[ai];
+
+                const double m = active_mass[ai];
+
+                double old_mass = node.mass;
+
+                node.mass += m;
+
+                if (node.mass > 0.0)
+
+                {
+
+                    node.comx = (node.comx * old_mass + x * m) / node.mass;
+
+                    node.comy = (node.comy * old_mass + y * m) / node.mass;
+
+                }
+
+                if (node.leaf)
+
+                {
+
+                    if (node.body == -1)
+
+                    {
+
+                        node.body = ai;
+
+                        return;
+
+                    }
+
+                    if (node.body == -2 || node.half <= min_half)
+
+                    {
+
+                        node.body = -2;
+
+                        return;
+
+                    }
+
+                    int existing_ai = node.body;
+
+                    double node_cx = node.cx;
+
+                    double node_cy = node.cy;
+
+                    double node_half = node.half;
+
+                    nodes[node_id].body = -1;
+
+                    nodes[node_id].leaf = false;
+
+                    double quarter = node_half * 0.5;
+
+                    int c0 = create_node(node_cx - quarter, node_cy - quarter, quarter);
+
+                    int c1 = create_node(node_cx + quarter, node_cy - quarter, quarter);
+
+                    int c2 = create_node(node_cx - quarter, node_cy + quarter, quarter);
+
+                    int c3 = create_node(node_cx + quarter, node_cy + quarter, quarter);
+
+                    nodes[node_id].child[0] = c0;
+
+                    nodes[node_id].child[1] = c1;
+
+                    nodes[node_id].child[2] = c2;
+
+                    nodes[node_id].child[3] = c3;
+
+                    const BHNode& fresh_node = nodes[node_id];
+
+                    int q_existing = child_quadrant(fresh_node, active_px[existing_ai], active_py[existing_ai]);
+
+                    int q_new = child_quadrant(fresh_node, x, y);
+
+                    insert_body(fresh_node.child[q_existing], existing_ai);
+
+                    insert_body(fresh_node.child[q_new], ai);
+
+                    return;
+
+                }
+
+                int q = child_quadrant(node, x, y);
+
+                insert_body(node.child[q], ai);
+
+            };
+
+            for (int ai = 0; ai < active_count; ++ai)
 
             {
 
-                const __m128d px_j = _mm_loadu_pd(&active_px[aj]);
-
-                const __m128d py_j = _mm_loadu_pd(&active_py[aj]);
-
-                const __m128d mass_j = _mm_loadu_pd(&active_mass[aj]);
-
-                const __m128d dx_v = _mm_sub_pd(px_j, px_i_v);
-
-                const __m128d dy_v = _mm_sub_pd(py_j, py_i_v);
-
-                __m128d dist_sq_v = _mm_add_pd(_mm_mul_pd(dx_v, dx_v), _mm_mul_pd(dy_v, dy_v));
-
-                dist_sq_v = _mm_max_pd(dist_sq_v, min_dist_sq_v);
-
-                const __m128d inv_dist_v = _mm_div_pd(one_v, _mm_sqrt_pd(dist_sq_v));
-
-                const __m128d inv_dist3_v = _mm_mul_pd(_mm_mul_pd(inv_dist_v, inv_dist_v), inv_dist_v);
-
-                const __m128d scale_v = _mm_mul_pd(_mm_mul_pd(gravity_k_v, mass_j), inv_dist3_v);
-
-                ax_v = _mm_add_pd(ax_v, _mm_mul_pd(scale_v, dx_v));
-
-                ay_v = _mm_add_pd(ay_v, _mm_mul_pd(scale_v, dy_v));
+                insert_body(root, ai);
 
             }
 
-            _mm_store_pd(ax_lanes, ax_v);
+            std::function<void(int, int, double&, double&)> accumulate_force =
 
-            _mm_store_pd(ay_lanes, ay_v);
-
-            ax_i += ax_lanes[0] + ax_lanes[1];
-
-            ay_i += ay_lanes[0] + ay_lanes[1];
-
-            for (; aj < active_count; ++aj)
+                [&](int node_id, int ai, double& ax, double& ay)
 
             {
 
-                const double dx = active_px[aj] - px_i;
+                const BHNode& node = nodes[node_id];
 
-                const double dy = active_py[aj] - py_i;
+                if (node.mass <= 0.0) return;
 
-                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+                double dx = node.comx - active_px[ai];
 
-                const double inv_dist = 1.0 / std::sqrt(dist_sq);
+                double dy = node.comy - active_py[ai];
 
-                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
+                double dist_sq = dx * dx + dy * dy + 1e-12;
 
-                const double scale = gravity_k * active_mass[aj] * inv_dist3;
+                if (node.leaf)
 
-                ax_i += scale * dx;
+                {
 
-                ay_i += scale * dy;
+                    if (node.body == ai || node.body == -1) return;
 
-            }
+                    dist_sq = std::max(dist_sq, min_dist_sq);
 
-#else
+                    double inv_dist = inv_sqrt(dist_sq);
 
-            #pragma omp simd reduction(+:ax_i, ay_i)
+                    double inv_dist3 = inv_dist * inv_dist * inv_dist;
 
-            for (int aj = 0; aj < ai; ++aj)
+                    double scale = gravity_k * node.mass * inv_dist3;
+
+                    ax += scale * dx;
+
+                    ay += scale * dy;
+
+                    return;
+
+                }
+
+                double size = 2.0 * node.half;
+
+                if ((size * size) / dist_sq < theta_sq)
+
+                {
+
+                    dist_sq = std::max(dist_sq, min_dist_sq);
+
+                    double inv_dist = inv_sqrt(dist_sq);
+
+                    double inv_dist3 = inv_dist * inv_dist * inv_dist;
+
+                    double scale = gravity_k * node.mass * inv_dist3;
+
+                    ax += scale * dx;
+
+                    ay += scale * dy;
+
+                    return;
+
+                }
+
+                for (int c = 0; c < 4; ++c)
+
+                {
+
+                    if (node.child[c] >= 0)
+
+                    {
+
+                        accumulate_force(node.child[c], ai, ax, ay);
+
+                    }
+
+                }
+
+            };
+
+            #pragma omp parallel for schedule(static)
+
+            for (int ai = 0; ai < active_count; ++ai)
 
             {
 
-                const double dx = active_px[aj] - px_i;
+                double ax_i = 0.0;
 
-                const double dy = active_py[aj] - py_i;
+                double ay_i = 0.0;
 
-                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
+                accumulate_force(root, ai, ax_i, ay_i);
 
-                const double inv_dist = 1.0 / std::sqrt(dist_sq);
+                ax_active[ai] = ax_i;
 
-                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
-
-                const double scale = gravity_k * active_mass[aj] * inv_dist3;
-
-                ax_i += scale * dx;
-
-                ay_i += scale * dy;
+                ay_active[ai] = ay_i;
 
             }
-
-            #pragma omp simd reduction(+:ax_i, ay_i)
-
-            for (int aj = ai + 1; aj < active_count; ++aj)
-
-            {
-
-                const double dx = active_px[aj] - px_i;
-
-                const double dy = active_py[aj] - py_i;
-
-                const double dist_sq = std::max(dx * dx + dy * dy, min_dist_sq);
-
-                const double inv_dist = 1.0 / std::sqrt(dist_sq);
-
-                const double inv_dist3 = inv_dist * inv_dist * inv_dist;
-
-                const double scale = gravity_k * active_mass[aj] * inv_dist3;
-
-                ax_i += scale * dx;
-
-                ay_i += scale * dy;
-
-            }
-
-#endif
-
-            ax_active[ai] = ax_i;
-
-            ay_active[ai] = ay_i;
 
         }
 
-        long long pair_count = (long long)active_count * (active_count - 1) / 2;
+ 
+
+ 
 
         auto accel_end = std::chrono::steady_clock::now();
 
@@ -624,85 +754,171 @@ public:
 
         auto collision_start = std::chrono::steady_clock::now();
 
-        /*elastic collisions between particles, with angle-aware response */
+        /*Spatial hash broad-phase + elastic narrow-phase response */
 
         const double min_coll_dist = 2.0 * PARTICLE_RADIUS;
 
         const double min_coll_dist_sq = min_coll_dist * min_coll_dist;
 
+        const double cell_size = min_coll_dist;
+
+        auto to_cell = [&](double v) {
+
+            return (int)std::floor(v / cell_size);
+
+        };
+
+        auto cell_key = [&](int cx, int cy) {
+
+            return (static_cast<long long>(cx) << 32) | (static_cast<unsigned int>(cy));
+
+        };
+
+        std::unordered_map<long long, std::vector<int>> grid;
+
+        grid.reserve((size_t)active_count * 2 + 1);
+
         for (int ai = 0; ai < active_count; ++ai)
 
         {
 
-            const int i = active_indices[ai];
+            int i = active_indices[ai];
 
-            for (int aj = ai + 1; aj < active_count; ++aj)
+            int cx = to_cell(particles[i].px);
+
+            int cy = to_cell(particles[i].py);
+
+            grid[cell_key(cx, cy)].push_back(i);
+
+        }
+
+        auto resolve_collision_pair = [&](int i, int j) {
+
+            Particle& a = particles[i];
+
+            Particle& b = particles[j];
+
+            double dx = b.px - a.px;
+
+            double dy = b.py - a.py;
+
+            double dist_sq = dx * dx + dy * dy;
+
+            if (dist_sq <= 0.0 || dist_sq > min_coll_dist_sq) return;
+
+            double dist = std::sqrt(dist_sq);
+
+            collision_count++;
+
+            double nx = dx / dist;
+
+            double ny = dy / dist;
+
+            double overlap = 0.5 * (min_coll_dist - dist);
+
+            a.px -= nx * overlap;
+
+            a.py -= ny * overlap;
+
+            b.px += nx * overlap;
+
+            b.py += ny * overlap;
+
+            double rvx = b.vx - a.vx;
+
+            double rvy = b.vy - a.vy;
+
+            double vel_along_normal = rvx * nx + rvy * ny;
+
+            if (vel_along_normal >= 0.0) return;
+
+            double restitution = 1.0;
+
+            double inv_mass_a = 1.0 / a.mass;
+
+            double inv_mass_b = 1.0 / b.mass;
+
+            double impulse_mag = -(1.0 + restitution) * vel_along_normal / (inv_mass_a + inv_mass_b);
+
+            double impulse_x = impulse_mag * nx;
+
+            double impulse_y = impulse_mag * ny;
+
+            a.vx -= impulse_x * inv_mass_a;
+
+            a.vy -= impulse_y * inv_mass_a;
+
+            b.vx += impulse_x * inv_mass_b;
+
+            b.vy += impulse_y * inv_mass_b;
+
+        };
+
+        const int neighbor_offsets[4][2] = {
+
+            {1, 0},
+
+            {0, 1},
+
+            {1, 1},
+
+            {-1, 1}
+
+        };
+
+        for (const auto& kv : grid)
+
+        {
+
+            long long key = kv.first;
+
+            int cx = static_cast<int>(key >> 32);
+
+            int cy = static_cast<int>(key & 0xFFFFFFFFLL);
+
+            const std::vector<int>& cell_particles = kv.second;
+
+            for (size_t a = 0; a < cell_particles.size(); ++a)
 
             {
 
-                const int j = active_indices[aj];
+                for (size_t b = a + 1; b < cell_particles.size(); ++b)
 
-                Particle& a = particles[i];
+                {
 
-                Particle& b = particles[j];
+                    resolve_collision_pair(cell_particles[a], cell_particles[b]);
 
-                double dx = b.px - a.px;
+                }
 
-                double dy = b.py - a.py;
+            }
 
-                double dist_sq = dx*dx + dy*dy;
+            for (int n = 0; n < 4; ++n)
 
-                if (dist_sq <= 0.0 || dist_sq > min_coll_dist_sq) continue;
+            {
 
-                double dist = sqrt(dist_sq);
+                int ncx = cx + neighbor_offsets[n][0];
 
-                collision_count++;
+                int ncy = cy + neighbor_offsets[n][1];
 
-                double nx = dx / dist;
+                auto it = grid.find(cell_key(ncx, ncy));
 
-                double ny = dy / dist;
+                if (it == grid.end()) continue;
 
-                double overlap = 0.5 * (min_coll_dist - dist);
+                const std::vector<int>& other = it->second;
 
-                a.px -= nx * overlap;
+                for (int i : cell_particles)
 
-                a.py -= ny * overlap;
+                {
 
-                b.px += nx * overlap;
+                    for (int j : other)
 
-                b.py += ny * overlap;
+                    {
 
-                /*relative velocity*/
+                        resolve_collision_pair(i, j);
 
-                double rvx = b.vx - a.vx;
+                    }
 
-                double rvy = b.vy - a.vy;
-
-                double vel_along_normal = rvx * nx + rvy * ny;
-
-                if (vel_along_normal >= 0.0)
-
-                    continue;
-
-                double restitution = 1.0; /*fully elastic*/
-
-                double inv_mass_a = 1.0 / a.mass;
-
-                double inv_mass_b = 1.0 / b.mass;
-
-                double impulse_mag = -(1.0 + restitution) * vel_along_normal / (inv_mass_a + inv_mass_b);
-
-                double impulse_x = impulse_mag * nx;
-
-                double impulse_y = impulse_mag * ny;
-
-                a.vx -= impulse_x * inv_mass_a;
-
-                a.vy -= impulse_y * inv_mass_a;
-
-                b.vx += impulse_x * inv_mass_b;
-
-                b.vy += impulse_y * inv_mass_b;
+                }
 
             }
 
