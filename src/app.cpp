@@ -14,8 +14,6 @@
 
 #include <random>
 
-#include <unordered_map>
-
 #include <utility>
 
 #include <vector>
@@ -318,23 +316,33 @@ class Simulator
 
     std::vector<double> active_mass;
 
+    std::vector<double> active_vx;
+
+    std::vector<double> active_vy;
+
+    std::vector<double> active_inv_mass;
+
     std::vector<double> ax_active;
 
     std::vector<double> ay_active;
+
+    std::vector<double> collision_dpx;
+
+    std::vector<double> collision_dpy;
+
+    std::vector<double> collision_dvx;
+
+    std::vector<double> collision_dvy;
 
     std::vector<int> active_indices;
 
     std::vector<BHNode> bh_nodes;
 
-    std::unordered_map<long long, std::vector<int>> collision_grid;
+    std::vector<std::pair<long long, int>> collision_entries;
 
-    std::vector<std::pair<int, int>> collision_pairs;
+    std::vector<long long> collision_cell_keys;
 
-#ifdef _OPENMP
-
-    std::vector<omp_lock_t> particle_locks;
-
-#endif
+    std::vector<size_t> collision_cell_offsets;
 
 public:
 
@@ -350,49 +358,33 @@ public:
 
         active_mass.reserve(NUM_ENTITIES);
 
+        active_vx.reserve(NUM_ENTITIES);
+
+        active_vy.reserve(NUM_ENTITIES);
+
+        active_inv_mass.reserve(NUM_ENTITIES);
+
         ax_active.reserve(NUM_ENTITIES);
 
         ay_active.reserve(NUM_ENTITIES);
+
+        collision_dpx.reserve(NUM_ENTITIES);
+
+        collision_dpy.reserve(NUM_ENTITIES);
+
+        collision_dvx.reserve(NUM_ENTITIES);
+
+        collision_dvy.reserve(NUM_ENTITIES);
 
         active_indices.reserve(NUM_ENTITIES);
 
         bh_nodes.reserve((size_t)NUM_ENTITIES * 8 + 8);
 
-        collision_grid.reserve((size_t)NUM_ENTITIES * 2 + 1);
+        collision_entries.reserve(NUM_ENTITIES);
 
-        collision_pairs.reserve((size_t)NUM_ENTITIES * 8);
+        collision_cell_keys.reserve(NUM_ENTITIES);
 
-#ifdef _OPENMP
-
-        particle_locks.resize(NUM_ENTITIES);
-
-        for (int i = 0; i < NUM_ENTITIES; ++i)
-
-        {
-
-            omp_init_lock(&particle_locks[i]);
-
-        }
-
-#endif
-
-    }
-
-    ~Simulator()
-
-    {
-
-#ifdef _OPENMP
-
-        for (int i = 0; i < NUM_ENTITIES; ++i)
-
-        {
-
-            omp_destroy_lock(&particle_locks[i]);
-
-        }
-
-#endif
+        collision_cell_offsets.reserve(NUM_ENTITIES + 1);
 
     }
 
@@ -444,6 +436,12 @@ public:
 
         active_mass.clear();
 
+        active_vx.clear();
+
+        active_vy.clear();
+
+        active_inv_mass.clear();
+
         active_indices.clear();
 
         for (int i = 0; i < count; ++i)
@@ -461,6 +459,12 @@ public:
                 active_py.push_back(particles[i].py);
 
                 active_mass.push_back(particles[i].mass);
+
+                active_vx.push_back(particles[i].vx);
+
+                active_vy.push_back(particles[i].vy);
+
+                active_inv_mass.push_back(1.0 / particles[i].mass);
 
             }
 
@@ -548,7 +552,7 @@ public:
 
             int root = create_node(root_cx, root_cy, root_half);
 
-            std::function<void(int, int)> insert_body = [&](int node_id, int ai) {
+            auto insert_body = [&](auto&& self, int node_id, int ai) -> void {
 
                 BHNode& node = bh_nodes[node_id];
 
@@ -632,9 +636,9 @@ public:
 
                     int q_new = child_quadrant(fresh_node, x, y);
 
-                    insert_body(fresh_node.child[q_existing], existing_ai);
+                    self(self, fresh_node.child[q_existing], existing_ai);
 
-                    insert_body(fresh_node.child[q_new], ai);
+                    self(self, fresh_node.child[q_new], ai);
 
                     return;
 
@@ -642,7 +646,7 @@ public:
 
                 int q = child_quadrant(node, x, y);
 
-                insert_body(node.child[q], ai);
+                self(self, node.child[q], ai);
 
             };
 
@@ -650,13 +654,11 @@ public:
 
             {
 
-                insert_body(root, ai);
+                insert_body(insert_body, root, ai);
 
             }
 
-            std::function<void(int, int, double&, double&)> accumulate_force =
-
-                [&](int node_id, int ai, double& ax, double& ay)
+            auto accumulate_force = [&](auto&& self, int node_id, int ai, const double px_i, const double py_i, double& ax, double& ay) -> void
 
             {
 
@@ -664,9 +666,9 @@ public:
 
                 if (node.mass <= 0.0) return;
 
-                double dx = node.comx - active_px[ai];
+                double dx = node.comx - px_i;
 
-                double dy = node.comy - active_py[ai];
+                double dy = node.comy - py_i;
 
                 double dist_sq = dx * dx + dy * dy + 1e-12;
 
@@ -722,7 +724,7 @@ public:
 
                     {
 
-                        accumulate_force(node.child[c], ai, ax, ay);
+                        self(self, node.child[c], ai, px_i, py_i, ax, ay);
 
                     }
 
@@ -730,7 +732,11 @@ public:
 
             };
 
+#ifdef _OPENMP
+
             #pragma omp parallel for schedule(static)
+
+#endif
 
             for (int ai = 0; ai < active_count; ++ai)
 
@@ -740,7 +746,11 @@ public:
 
                 double ay_i = 0.0;
 
-                accumulate_force(root, ai, ax_i, ay_i);
+                const double px_i = active_px[ai];
+
+                const double py_i = active_py[ai];
+
+                accumulate_force(accumulate_force, root, ai, px_i, py_i, ax_i, ay_i);
 
                 ax_active[ai] = ax_i;
 
@@ -758,7 +768,11 @@ public:
 
         accel_ms = std::chrono::duration<double, std::milli>(accel_end - accel_start).count();
 
+    #ifdef _OPENMP
+
         #pragma omp parallel for schedule(static)
+
+    #endif
 
         for (int ai = 0; ai < active_count; ++ai)
 
@@ -846,9 +860,9 @@ public:
 
         };
 
-        collision_grid.clear();
+        collision_entries.clear();
 
-        collision_grid.reserve(std::max(collision_grid.bucket_count(), (size_t)active_count * 2 + 1));
+        collision_entries.reserve(std::max(collision_entries.capacity(), (size_t)active_count));
 
         for (int ai = 0; ai < active_count; ++ai)
 
@@ -856,23 +870,71 @@ public:
 
             int i = active_indices[ai];
 
-            int cx = to_cell(particles[i].px);
+            const Particle& p = particles[i];
 
-            int cy = to_cell(particles[i].py);
+            active_px[ai] = p.px;
 
-            collision_grid[cell_key(cx, cy)].push_back(i);
+            active_py[ai] = p.py;
+
+            active_vx[ai] = p.vx;
+
+            active_vy[ai] = p.vy;
+
+            int cx = to_cell(p.px);
+
+            int cy = to_cell(p.py);
+
+            collision_entries.push_back({cell_key(cx, cy), ai});
 
         }
 
-        auto resolve_collision_pair = [&](int i, int j) {
+        std::sort(collision_entries.begin(), collision_entries.end(),
 
-            Particle& a = particles[i];
+                  [](const std::pair<long long, int>& a, const std::pair<long long, int>& b) {
 
-            Particle& b = particles[j];
+                      return a.first < b.first;
 
-            double dx = b.px - a.px;
+                  });
 
-            double dy = b.py - a.py;
+        collision_cell_keys.clear();
+
+        collision_cell_offsets.clear();
+
+        collision_cell_keys.reserve(collision_entries.size());
+
+        collision_cell_offsets.reserve(collision_entries.size() + 1);
+
+        for (size_t i = 0; i < collision_entries.size(); ++i)
+
+        {
+
+            if (i == 0 || collision_entries[i].first != collision_entries[i - 1].first)
+
+            {
+
+                collision_cell_keys.push_back(collision_entries[i].first);
+
+                collision_cell_offsets.push_back(i);
+
+            }
+
+        }
+
+        collision_cell_offsets.push_back(collision_entries.size());
+
+        collision_dpx.assign(active_count, 0.0);
+
+        collision_dpy.assign(active_count, 0.0);
+
+        collision_dvx.assign(active_count, 0.0);
+
+        collision_dvy.assign(active_count, 0.0);
+
+        auto resolve_collision_pair = [&](int ai, int aj) {
+
+            double dx = active_px[aj] - active_px[ai];
+
+            double dy = active_py[aj] - active_py[ai];
 
             double dist_sq = dx * dx + dy * dy;
 
@@ -882,23 +944,25 @@ public:
 
             collision_count++;
 
-            double nx = dx / dist;
+            double inv_dist = 1.0 / dist;
 
-            double ny = dy / dist;
+            double nx = dx * inv_dist;
+
+            double ny = dy * inv_dist;
 
             double overlap = 0.5 * (min_coll_dist - dist);
 
-            a.px -= nx * overlap;
+            collision_dpx[ai] -= nx * overlap;
 
-            a.py -= ny * overlap;
+            collision_dpy[ai] -= ny * overlap;
 
-            b.px += nx * overlap;
+            collision_dpx[aj] += nx * overlap;
 
-            b.py += ny * overlap;
+            collision_dpy[aj] += ny * overlap;
 
-            double rvx = b.vx - a.vx;
+            double rvx = active_vx[aj] - active_vx[ai];
 
-            double rvy = b.vy - a.vy;
+            double rvy = active_vy[aj] - active_vy[ai];
 
             double vel_along_normal = rvx * nx + rvy * ny;
 
@@ -906,9 +970,9 @@ public:
 
             double restitution = 1.0;
 
-            double inv_mass_a = 1.0 / a.mass;
+            double inv_mass_a = active_inv_mass[ai];
 
-            double inv_mass_b = 1.0 / b.mass;
+            double inv_mass_b = active_inv_mass[aj];
 
             double impulse_mag = -(1.0 + restitution) * vel_along_normal / (inv_mass_a + inv_mass_b);
 
@@ -916,13 +980,13 @@ public:
 
             double impulse_y = impulse_mag * ny;
 
-            a.vx -= impulse_x * inv_mass_a;
+            collision_dvx[ai] -= impulse_x * inv_mass_a;
 
-            a.vy -= impulse_y * inv_mass_a;
+            collision_dvy[ai] -= impulse_y * inv_mass_a;
 
-            b.vx += impulse_x * inv_mass_b;
+            collision_dvx[aj] += impulse_x * inv_mass_b;
 
-            b.vy += impulse_y * inv_mass_b;
+            collision_dvy[aj] += impulse_y * inv_mass_b;
 
         };
 
@@ -938,27 +1002,41 @@ public:
 
         };
 
-        for (const auto& kv : collision_grid)
+        auto find_cell_index = [&](long long key) -> int {
+
+            auto it = std::lower_bound(collision_cell_keys.begin(), collision_cell_keys.end(), key);
+
+            if (it == collision_cell_keys.end() || *it != key) return -1;
+
+            return (int)std::distance(collision_cell_keys.begin(), it);
+
+        };
+
+        for (size_t cell_idx = 0; cell_idx < collision_cell_keys.size(); ++cell_idx)
 
         {
 
-            long long key = kv.first;
+            long long key = collision_cell_keys[cell_idx];
 
             int cx = static_cast<int>(key >> 32);
 
             int cy = static_cast<int>(static_cast<uint32_t>(key & 0xFFFFFFFFULL));
 
-            const std::vector<int>& cell_particles = kv.second;
+            size_t begin = collision_cell_offsets[cell_idx];
 
-            for (size_t a = 0; a < cell_particles.size(); ++a)
+            size_t end = collision_cell_offsets[cell_idx + 1];
+
+            for (size_t a = begin; a < end; ++a)
 
             {
 
-                for (size_t b = a + 1; b < cell_particles.size(); ++b)
+                const int ai = collision_entries[a].second;
+
+                for (size_t b = a + 1; b < end; ++b)
 
                 {
 
-                    resolve_collision_pair(cell_particles[a], cell_particles[b]);
+                    resolve_collision_pair(ai, collision_entries[b].second);
 
                 }
 
@@ -972,27 +1050,55 @@ public:
 
                 int ncy = cy + neighbor_offsets[n][1];
 
-                auto it = collision_grid.find(cell_key(ncx, ncy));
+                int neighbor_idx = find_cell_index(cell_key(ncx, ncy));
 
-                if (it == collision_grid.end()) continue;
+                if (neighbor_idx < 0) continue;
 
-                const std::vector<int>& other = it->second;
+                size_t other_begin = collision_cell_offsets[(size_t)neighbor_idx];
 
-                for (int i : cell_particles)
+                size_t other_end = collision_cell_offsets[(size_t)neighbor_idx + 1];
+
+                for (size_t a = begin; a < end; ++a)
 
                 {
 
-                    for (int j : other)
+                    const int ai = collision_entries[a].second;
+
+                    for (size_t b = other_begin; b < other_end; ++b)
 
                     {
 
-                        resolve_collision_pair(i, j);
+                        resolve_collision_pair(ai, collision_entries[b].second);
 
                     }
 
                 }
 
             }
+
+        }
+
+#ifdef _OPENMP
+
+        #pragma omp parallel for schedule(static)
+
+#endif
+
+        for (int ai = 0; ai < active_count; ++ai)
+
+        {
+
+            const int i = active_indices[ai];
+
+            Particle& p = particles[i];
+
+            p.px = active_px[ai] + collision_dpx[ai];
+
+            p.py = active_py[ai] + collision_dpy[ai];
+
+            p.vx = active_vx[ai] + collision_dvx[ai];
+
+            p.vy = active_vy[ai] + collision_dvy[ai];
 
         }
 
