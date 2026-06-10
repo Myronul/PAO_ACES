@@ -16,7 +16,15 @@
 
 #include <unordered_map>
 
+#include <utility>
+
 #include <vector>
+
+#ifdef _OPENMP
+
+#include <omp.h>
+
+#endif
 
 #if defined(__SSE2__)
 
@@ -34,13 +42,13 @@
 
 #define GRAVITYCONST    6.67430e-11
 
-#define SCALE_G         1.0e8       /* Scale factor to make gravity visible on screen */
+#define SCALE_G         1.0e8
 
-#define DT              0.016       /* Delta time per frame (~60fps) */
+#define DT              0.016
 
-#define PARTICLE_RADIUS 8           /* Visual radius in pixels */
+#define PARTICLE_RADIUS 8
 
-#define MIN_DIST        20.0        /* Minimum distance to avoid singularity */
+#define MIN_DIST        20.0
 
 static uint32_t frameBuffer[WIDTH * HEIGHT];
 
@@ -75,8 +83,6 @@ static inline double inv_sqrt(double x)
 {
 
 #if USE_FAST_INV_SQRT && defined(__SSE__)
-
-    /* Fast reciprocal sqrt seed in float, refined in double precision. */
 
     __m128 x_ps = _mm_set_ss((float)x);
 
@@ -268,6 +274,30 @@ class Simulator
 
 {
 
+    struct BHNode
+
+    {
+
+        double cx = 0.0;
+
+        double cy = 0.0;
+
+        double half = 0.0;
+
+        double mass = 0.0;
+
+        double comx = 0.0;
+
+        double comy = 0.0;
+
+        int body = -1; /* -1 empty, >=0 single body, -2 aggregated leaf */
+
+        bool leaf = true;
+
+        int child[4] = {-1, -1, -1, -1};
+
+    };
+
     Particle particles[NUM_ENTITIES];
 
     int count;
@@ -282,6 +312,30 @@ class Simulator
 
     double bound_max_y = 0.0;
 
+    std::vector<double> active_px;
+
+    std::vector<double> active_py;
+
+    std::vector<double> active_mass;
+
+    std::vector<double> ax_active;
+
+    std::vector<double> ay_active;
+
+    std::vector<int> active_indices;
+
+    std::vector<BHNode> bh_nodes;
+
+    std::unordered_map<long long, std::vector<int>> collision_grid;
+
+    std::vector<std::pair<int, int>> collision_pairs;
+
+#ifdef _OPENMP
+
+    std::vector<omp_lock_t> particle_locks;
+
+#endif
+
 public:
 
     Simulator() : count(0)
@@ -289,6 +343,56 @@ public:
     {
 
         memset(particles, 0, sizeof(particles));
+
+        active_px.reserve(NUM_ENTITIES);
+
+        active_py.reserve(NUM_ENTITIES);
+
+        active_mass.reserve(NUM_ENTITIES);
+
+        ax_active.reserve(NUM_ENTITIES);
+
+        ay_active.reserve(NUM_ENTITIES);
+
+        active_indices.reserve(NUM_ENTITIES);
+
+        bh_nodes.reserve((size_t)NUM_ENTITIES * 8 + 8);
+
+        collision_grid.reserve((size_t)NUM_ENTITIES * 2 + 1);
+
+        collision_pairs.reserve((size_t)NUM_ENTITIES * 8);
+
+#ifdef _OPENMP
+
+        particle_locks.resize(NUM_ENTITIES);
+
+        for (int i = 0; i < NUM_ENTITIES; ++i)
+
+        {
+
+            omp_init_lock(&particle_locks[i]);
+
+        }
+
+#endif
+
+    }
+
+    ~Simulator()
+
+    {
+
+#ifdef _OPENMP
+
+        for (int i = 0; i < NUM_ENTITIES; ++i)
+
+        {
+
+            omp_destroy_lock(&particle_locks[i]);
+
+        }
+
+#endif
 
     }
 
@@ -334,21 +438,13 @@ public:
 
         auto accel_start = std::chrono::steady_clock::now();
 
-        std::vector<double> active_px;
+        active_px.clear();
 
-        std::vector<double> active_py;
+        active_py.clear();
 
-        std::vector<double> active_mass;
+        active_mass.clear();
 
-        std::vector<int> active_indices;
-
-        active_px.reserve(count);
-
-        active_py.reserve(count);
-
-        active_mass.reserve(count);
-
-        active_indices.reserve(count);
+        active_indices.clear();
 
         for (int i = 0; i < count; ++i)
 
@@ -372,37 +468,13 @@ public:
 
         int active_count = (int)active_indices.size();
 
-        std::vector<double> ax_active(active_count, 0.0);
+        ax_active.assign(active_count, 0.0);
 
-        std::vector<double> ay_active(active_count, 0.0);
+        ay_active.assign(active_count, 0.0);
 
         const double min_dist_sq = MIN_DIST * MIN_DIST;
 
         const double gravity_k = SCALE_G * GRAVITYCONST;
-
-        struct BHNode
-
-        {
-
-            double cx = 0.0;
-
-            double cy = 0.0;
-
-            double half = 0.0;
-
-            double mass = 0.0;
-
-            double comx = 0.0;
-
-            double comy = 0.0;
-
-            int body = -1; /* -1 empty, >=0 single body, -2 aggregated leaf */
-
-            bool leaf = true;
-
-            int child[4] = {-1, -1, -1, -1};
-
-        };
 
         long long pair_count = (long long)active_count * (active_count - 1) / 2;
 
@@ -444,9 +516,9 @@ public:
 
             const double theta_sq = theta * theta;
 
-            std::vector<BHNode> nodes;
+            bh_nodes.clear();
 
-            nodes.reserve((size_t)active_count * 8 + 8);
+            bh_nodes.reserve(std::max(bh_nodes.capacity(), (size_t)active_count * 8 + 8));
 
             auto create_node = [&](double cx, double cy, double half) {
 
@@ -458,9 +530,9 @@ public:
 
                 n.half = half;
 
-                nodes.push_back(n);
+                bh_nodes.push_back(n);
 
-                return (int)nodes.size() - 1;
+                return (int)bh_nodes.size() - 1;
 
             };
 
@@ -478,7 +550,7 @@ public:
 
             std::function<void(int, int)> insert_body = [&](int node_id, int ai) {
 
-                BHNode& node = nodes[node_id];
+                BHNode& node = bh_nodes[node_id];
 
                 const double x = active_px[ai];
 
@@ -532,9 +604,9 @@ public:
 
                     double node_half = node.half;
 
-                    nodes[node_id].body = -1;
+                    bh_nodes[node_id].body = -1;
 
-                    nodes[node_id].leaf = false;
+                    bh_nodes[node_id].leaf = false;
 
                     double quarter = node_half * 0.5;
 
@@ -546,15 +618,15 @@ public:
 
                     int c3 = create_node(node_cx + quarter, node_cy + quarter, quarter);
 
-                    nodes[node_id].child[0] = c0;
+                    bh_nodes[node_id].child[0] = c0;
 
-                    nodes[node_id].child[1] = c1;
+                    bh_nodes[node_id].child[1] = c1;
 
-                    nodes[node_id].child[2] = c2;
+                    bh_nodes[node_id].child[2] = c2;
 
-                    nodes[node_id].child[3] = c3;
+                    bh_nodes[node_id].child[3] = c3;
 
-                    const BHNode& fresh_node = nodes[node_id];
+                    const BHNode& fresh_node = bh_nodes[node_id];
 
                     int q_existing = child_quadrant(fresh_node, active_px[existing_ai], active_py[existing_ai]);
 
@@ -588,7 +660,7 @@ public:
 
             {
 
-                const BHNode& node = nodes[node_id];
+                const BHNode& node = bh_nodes[node_id];
 
                 if (node.mass <= 0.0) return;
 
@@ -774,9 +846,9 @@ public:
 
         };
 
-        std::unordered_map<long long, std::vector<int>> grid;
+        collision_grid.clear();
 
-        grid.reserve((size_t)active_count * 2 + 1);
+        collision_grid.reserve(std::max(collision_grid.bucket_count(), (size_t)active_count * 2 + 1));
 
         for (int ai = 0; ai < active_count; ++ai)
 
@@ -788,7 +860,7 @@ public:
 
             int cy = to_cell(particles[i].py);
 
-            grid[cell_key(cx, cy)].push_back(i);
+            collision_grid[cell_key(cx, cy)].push_back(i);
 
         }
 
@@ -866,7 +938,7 @@ public:
 
         };
 
-        for (const auto& kv : grid)
+        for (const auto& kv : collision_grid)
 
         {
 
@@ -874,7 +946,7 @@ public:
 
             int cx = static_cast<int>(key >> 32);
 
-            int cy = static_cast<int>(key & 0xFFFFFFFFLL);
+            int cy = static_cast<int>(static_cast<uint32_t>(key & 0xFFFFFFFFULL));
 
             const std::vector<int>& cell_particles = kv.second;
 
@@ -900,9 +972,9 @@ public:
 
                 int ncy = cy + neighbor_offsets[n][1];
 
-                auto it = grid.find(cell_key(ncx, ncy));
+                auto it = collision_grid.find(cell_key(ncx, ncy));
 
-                if (it == grid.end()) continue;
+                if (it == collision_grid.end()) continue;
 
                 const std::vector<int>& other = it->second;
 
